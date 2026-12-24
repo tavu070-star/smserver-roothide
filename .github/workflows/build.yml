@@ -1,0 +1,1109 @@
+# Dựng SMServer (ssut/ios-smsserver) trên máy macOS của GitHub rồi đóng gói lại cho RootHide.
+# Kết quả: một Release trong chính kho này, chứa hai file .deb kiến trúc iphoneos-arm64e.
+#
+# Builds SMServer on a GitHub-hosted macOS runner with the project's own build script,
+# repacks the two rootless packages for RootHide and publishes them as a release of this repository.
+name: Build SMServer for RootHide
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Commit of ssut/ios-smsserver to build"
+        default: "139df746501e0f7261a59898ce438a2dc318be93"
+      xcode:
+        description: "Xcode: auto (newest stable, then the runner default), default, or a version such as 16.4"
+        default: "auto"
+      runner:
+        description: "macOS runner image"
+        default: "macos-15"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-smserver-roothide
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and repack
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 75
+    env:
+      UPSTREAM_REPO: https://github.com/ssut/ios-smsserver.git
+      UPSTREAM_REF: ${{ inputs.upstream_ref || '139df746501e0f7261a59898ce438a2dc318be93' }}
+      XCODE_CHOICE: ${{ inputs.xcode || 'auto' }}
+    steps:
+      - name: Prepare tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/out" "$RUNNER_TEMP/work"
+          {
+            echo "TOOLS=$RUNNER_TEMP/tools"
+            echo "OUT=$RUNNER_TEMP/out"
+            echo "WORK=$RUNNER_TEMP/work"
+          } >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/tools/roothide_repack.py" <<'ROOTHIDE_REPACK_PY_END'
+          #!/usr/bin/env python3
+          """Repack rootless Debian packages (iphoneos-arm64, files under /var/jb) for RootHide
+          (iphoneos-arm64e, files relative to the random jbroot).
+
+          It performs the same steps as the "Directly Convert Simple Tweaks" mode of RootHide Patcher
+          (https://github.com/roothide/RootHidePatcher, patch.sh), without touching the file system as root:
+
+            * everything under /var/jb moves to the package root (= jbroot);
+            * Mach-O rpaths / dylib references into /var/jb are redirected to @loader_path/.jbroot;
+            * every Mach-O is re-signed with ldid; executables get the RootHide base entitlements merged in;
+            * maintainer scripts get jbroot-based paths, paths on the real file system go through /rootfs;
+            * Architecture becomes iphoneos-arm64e.
+
+          Usage:
+            roothide_repack.py convert <dir-or-deb>... --out <dir>
+            roothide_repack.py verify <deb>...
+
+          External tools: install_name_tool (or llvm-install-name-tool) and ldid (ProcursusTeam).
+          Override with the INSTALL_NAME_TOOL / LDID environment variables. Python 3.9+, standard library only.
+          """
+          import argparse
+          import bz2
+          import gzip
+          import hashlib
+          import io
+          import lzma
+          import os
+          import re
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import time
+
+          ROOTLESS_PREFIX = "/var/jb"
+          JBROOT_REF = "@loader_path/.jbroot"
+          SCRIPT_NAMES = ("preinst", "prerm", "postinst", "postrm", "extrainst_")
+
+          # https://github.com/roothide/Developer/blob/main/roothide.entitlements
+          ROOTHIDE_ENTITLEMENTS = """<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>platform-application</key>
+              <true/>
+              <key>com.apple.private.security.no-sandbox</key>
+              <true/>
+              <key>com.apple.private.security.storage.AppBundles</key>
+              <true/>
+              <key>com.apple.private.security.storage.AppDataContainers</key>
+              <true/>
+          </dict>
+          </plist>
+          """
+          ROOTHIDE_ENTITLEMENT_KEYS = (
+              "platform-application",
+              "com.apple.private.security.no-sandbox",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.private.security.storage.AppDataContainers",
+          )
+
+
+          class RepackError(Exception):
+              pass
+
+
+          def log(message):
+              print("[roothide-repack] " + message, flush=True)
+
+
+          # ---------------------------------------------------------------------------------------------
+          # tools
+          # ---------------------------------------------------------------------------------------------
+
+          def find_tool(env_name, candidates):
+              value = os.environ.get(env_name)
+              if value:
+                  return value
+              for candidate in candidates:
+                  path = shutil.which(candidate)
+                  if path:
+                      return path
+              raise RepackError("required tool not found (%s); set %s" % (" / ".join(candidates), env_name))
+
+
+          def install_name_tool():
+              return find_tool("INSTALL_NAME_TOOL", ("install_name_tool", "llvm-install-name-tool"))
+
+
+          def ldid():
+              return find_tool("LDID", ("ldid",))
+
+
+          def run(args):
+              proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              output = proc.stdout.decode("utf-8", "replace").strip()
+              if proc.returncode != 0:
+                  raise RepackError("command failed (%d): %s\n%s" % (proc.returncode, " ".join(args), output))
+              return output
+
+
+          # ---------------------------------------------------------------------------------------------
+          # ar / compression
+          # ---------------------------------------------------------------------------------------------
+
+          def read_ar(blob):
+              if blob[:8] != b"!<arch>\n":
+                  raise RepackError("not a Debian package (missing ar magic)")
+              members = []
+              offset = 8
+              while offset + 60 <= len(blob):
+                  header = blob[offset:offset + 60]
+                  offset += 60
+                  if header[58:60] != b"`\n":
+                      raise RepackError("corrupt ar header at offset %d" % (offset - 60))
+                  name = header[0:16].decode("ascii").rstrip()
+                  size = int(header[48:58].decode("ascii").strip())
+                  data = blob[offset:offset + size]
+                  if len(data) != size:
+                      raise RepackError("truncated ar member %r" % name)
+                  offset += size + (size & 1)
+                  if name.startswith("#1/"):  # BSD long name
+                      length = int(name[3:])
+                      name = data[:length].rstrip(b"\0").decode("utf-8")
+                      data = data[length:]
+                  members.append((name.rstrip("/"), data))
+              return members
+
+
+          def ar_member(name, data, stamp):
+              header = ("%-16s%-12d%-6d%-6d%-8s%-10d`\n" % (name, stamp, 0, 0, "100644", len(data))).encode("ascii")
+              assert len(header) == 60
+              return header + data + (b"\n" if len(data) % 2 else b"")
+
+
+          def decompress(name, data):
+              if name.endswith(".tar"):
+                  return data
+              if name.endswith(".gz"):
+                  return gzip.decompress(data)
+              if name.endswith(".xz") or name.endswith(".lzma"):
+                  return lzma.decompress(data)
+              if name.endswith(".bz2"):
+                  return bz2.decompress(data)
+              if name.endswith(".zst"):
+                  tool = shutil.which("zstd")
+                  if not tool:
+                      raise RepackError("%s is zstd-compressed and the zstd tool is not installed" % name)
+                  proc = subprocess.run([tool, "-dc"], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  if proc.returncode != 0:
+                      raise RepackError("zstd failed: " + proc.stderr.decode("utf-8", "replace"))
+                  return proc.stdout
+              raise RepackError("unsupported member compression: %s" % name)
+
+
+          def split_deb(blob):
+              members = read_ar(blob)
+              names = [name for name, _ in members]
+              if not names or names[0] != "debian-binary":
+                  raise RepackError("not a Debian binary package (members: %s)" % names)
+              control = data = None
+              for name, payload in members:
+                  if name.startswith("control.tar"):
+                      control = decompress(name, payload)
+                  elif name.startswith("data.tar"):
+                      data = decompress(name, payload)
+              if control is None or data is None:
+                  raise RepackError("package lacks control.tar/data.tar (members: %s)" % names)
+              return control, data
+
+
+          # ---------------------------------------------------------------------------------------------
+          # Mach-O (read-only parsing; modifications are done by install_name_tool)
+          # ---------------------------------------------------------------------------------------------
+
+          THIN_MAGICS = {
+              b"\xcf\xfa\xed\xfe": ("<", True),
+              b"\xce\xfa\xed\xfe": ("<", False),
+              b"\xfe\xed\xfa\xcf": (">", True),
+              b"\xfe\xed\xfa\xce": (">", False),
+          }
+          FAT_MAGICS = {b"\xca\xfe\xba\xbe": False, b"\xca\xfe\xba\xbf": True}
+          MH_EXECUTE = 2
+          LC_REQ_DYLD = 0x80000000
+          LC_ID_DYLIB = 0xD
+          LC_RPATH = 0x1C | LC_REQ_DYLD
+          LOAD_DYLIB_COMMANDS = {
+              0xC: "LC_LOAD_DYLIB",
+              0x18 | LC_REQ_DYLD: "LC_LOAD_WEAK_DYLIB",
+              0x1F | LC_REQ_DYLD: "LC_REEXPORT_DYLIB",
+              0x20: "LC_LAZY_LOAD_DYLIB",
+              0x23 | LC_REQ_DYLD: "LC_LOAD_UPWARD_DYLIB",
+          }
+
+
+          def macho_slices(data):
+              """Return [(offset, size)] of the thin Mach-O images in data, or [] when data is not Mach-O."""
+              head = data[:4]
+              if head in THIN_MAGICS:
+                  return [(0, len(data))]
+              if head in FAT_MAGICS:
+                  if len(data) < 8:
+                      return []
+                  count = struct.unpack(">I", data[4:8])[0]
+                  if count == 0 or count > 16:  # also rules out Java class files (same magic)
+                      return []
+                  wide = FAT_MAGICS[head]
+                  entry = 32 if wide else 20
+                  slices = []
+                  for index in range(count):
+                      base = 8 + index * entry
+                      if base + entry > len(data):
+                          return []
+                      if wide:
+                          offset, size = struct.unpack(">QQ", data[base + 8:base + 24])
+                      else:
+                          offset, size = struct.unpack(">II", data[base + 8:base + 16])
+                      if offset + size > len(data) or data[offset:offset + 4] not in THIN_MAGICS:
+                          return []
+                      slices.append((offset, size))
+                  return slices
+              return []
+
+
+          def _lc_string(image, start, size, field_offset, endian):
+              offset = struct.unpack(endian + "I", image[start + field_offset:start + field_offset + 4])[0]
+              raw = image[start + offset:start + size]
+              return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+          def parse_thin(image):
+              endian, is64 = THIN_MAGICS[image[:4]]
+              cputype, cpusubtype, filetype, ncmds, sizeofcmds = struct.unpack(endian + "iiIII", image[4:24])
+              offset = 32 if is64 else 28
+              info = {"cputype": cputype, "cpusubtype": cpusubtype & 0x00FFFFFF, "filetype": filetype,
+                      "rpaths": [], "dylibs": [], "id": None}
+              for _ in range(ncmds):
+                  cmd, cmdsize = struct.unpack(endian + "II", image[offset:offset + 8])
+                  if cmdsize < 8:
+                      raise RepackError("corrupt load command")
+                  if cmd == LC_RPATH:
+                      info["rpaths"].append(_lc_string(image, offset, cmdsize, 8, endian))
+                  elif cmd == LC_ID_DYLIB:
+                      info["id"] = _lc_string(image, offset, cmdsize, 8, endian)
+                  elif cmd in LOAD_DYLIB_COMMANDS:
+                      info["dylibs"].append(_lc_string(image, offset, cmdsize, 8, endian))
+                  offset += cmdsize
+              return info
+
+
+          def macho_info(data):
+              """Return a list with one dict per architecture slice ([] when data is not Mach-O)."""
+              return [parse_thin(data[offset:offset + size]) for offset, size in macho_slices(data)]
+
+
+          def arch_name(info):
+              names = {(0x0100000C, 0): "arm64", (0x0100000C, 1): "arm64v8", (0x0100000C, 2): "arm64e",
+                       (0x01000007, 3): "x86_64", (12, 9): "armv7", (12, 11): "armv7s"}
+              return names.get((info["cputype"], info["cpusubtype"]), "cpu%d/%d" % (info["cputype"], info["cpusubtype"]))
+
+
+          def in_rootless_prefix(path):
+              return path == ROOTLESS_PREFIX or path.startswith(ROOTLESS_PREFIX + "/")
+
+
+          def to_jbroot_ref(path):
+              return JBROOT_REF + path[len(ROOTLESS_PREFIX):]
+
+
+          def rootless_references(infos):
+              found = []
+              for info in infos:
+                  for kind, values in (("rpath", info["rpaths"]), ("dylib", info["dylibs"]), ("id", [info["id"]])):
+                      for value in values:
+                          if value and in_rootless_prefix(value):
+                              found.append("%s %s (%s)" % (kind, value, arch_name(info)))
+              return found
+
+
+          def patch_macho(path, display):
+              """Redirect /var/jb references in the Mach-O at `path` and re-sign it. Returns notes for the report."""
+              with open(path, "rb") as handle:
+                  infos = macho_info(handle.read())
+              notes = []
+              key = lambda info: (tuple(info["rpaths"]), tuple(info["dylibs"]), info["id"])
+              if any(key(info) != key(infos[0]) for info in infos[1:]):
+                  differing = [i for i in infos if rootless_references([i]) != rootless_references([infos[0]])]
+                  if differing:
+                      raise RepackError("%s: architecture slices reference different /var/jb paths" % display)
+
+              first = infos[0]
+              args = []
+              present = set(first["rpaths"])
+              for rpath in dict.fromkeys(first["rpaths"]):
+                  if not in_rootless_prefix(rpath):
+                      continue
+                  target = to_jbroot_ref(rpath)
+                  if target in present:
+                      args += ["-delete_rpath", rpath]
+                      notes.append("rpath %s removed (%s already present)" % (rpath, target))
+                  else:
+                      args += ["-rpath", rpath, target]
+                      present.add(target)
+                      notes.append("rpath %s -> %s" % (rpath, target))
+              for dylib in dict.fromkeys(first["dylibs"]):
+                  if in_rootless_prefix(dylib):
+                      args += ["-change", dylib, to_jbroot_ref(dylib)]
+                      notes.append("dylib %s -> %s" % (dylib, to_jbroot_ref(dylib)))
+              if first["id"] and in_rootless_prefix(first["id"]):
+                  args += ["-id", to_jbroot_ref(first["id"])]
+                  notes.append("id %s -> %s" % (first["id"], to_jbroot_ref(first["id"])))
+              if args:
+                  run([install_name_tool()] + args + [path])
+
+              executable = any(info["filetype"] == MH_EXECUTE for info in infos)
+              if executable:
+                  entitlements = path + ".roothide-entitlements.xml"
+                  with open(entitlements, "w", encoding="utf-8") as handle:
+                      handle.write(ROOTHIDE_ENTITLEMENTS)
+                  try:
+                      run([ldid(), "-Hsha256", "-M", "-S" + entitlements, path])
+                  finally:
+                      os.unlink(entitlements)
+                  notes.append("re-signed, RootHide entitlements merged")
+              else:
+                  run([ldid(), "-Hsha256", "-S", path])
+                  notes.append("re-signed")
+
+              with open(path, "rb") as handle:
+                  left = rootless_references(macho_info(handle.read()))
+              if left:
+                  raise RepackError("%s: /var/jb references remain after patching: %s" % (display, "; ".join(left)))
+              return notes
+
+
+          def entitlements_of(data):
+              """Entitlements XML of a (thin or fat) Mach-O as reported by ldid, '' when there are none."""
+              with tempfile.TemporaryDirectory() as tmp:
+                  path = os.path.join(tmp, "binary")
+                  with open(path, "wb") as handle:
+                      handle.write(data)
+                  proc = subprocess.run([ldid(), "-e", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  return proc.stdout.decode("utf-8", "replace") if proc.returncode == 0 else ""
+
+
+          # ---------------------------------------------------------------------------------------------
+          # maintainer scripts / control
+          # ---------------------------------------------------------------------------------------------
+
+          REAL_FS_DIRS = ("Applications", "Library", "private", "System", "sbin", "bin", "etc", "lib", "usr", "var")
+          REAL_VAR_MOBILE = re.compile(r"(?<![A-Za-z0-9_./-])/var/mobile(?=[/\"'\s;:)]|$)", re.M)
+
+
+          def convert_script(text):
+              """Port of the maintainer-script rules in RootHide Patcher's patch.sh, plus /var/mobile handling.
+
+              Under RootHide the bootstrap tools treat jbroot as "/", and the real file system is reached
+              through /rootfs. So "/var/jb/x" becomes "/x" and real paths such as "/var/mobile" become
+              "/rootfs/var/mobile".
+              """
+              text = text.replace("iphoneos-arm64", "iphoneos-arm64e").replace("iphoneos-arm64ee", "iphoneos-arm64e")
+              text = text.replace("/var/jb/", "/-var/jb/-")
+              text = text.replace("/var/jb", "/-var/jb-")
+              for name in REAL_FS_DIRS:
+                  text = text.replace(" /%s/" % name, " /rootfs/%s/" % name)
+              text = text.replace('DIR="/Library/', 'DIR="/rootfs/Library/')
+              # Not in patch.sh: /var/mobile that is quoted or assigned (not preceded by a space) is a real path too.
+              text = REAL_VAR_MOBILE.sub("/rootfs/var/mobile", text)
+              first, newline, rest = text.partition("\n")
+              first = re.sub(r"^#!\s*/rootfs/", "#! /", first)  # the interpreter lives in jbroot
+              text = first + newline + rest
+              text = text.replace("/-var/jb/-", "/")
+              text = text.replace("/-var/jb-", "/var/jb")
+              return text
+
+
+          def convert_control(text):
+              lines = [line for line in text.splitlines() if line.strip()]
+              out = []
+              seen_arch = False
+              for line in lines:
+                  if line.lower().startswith("architecture:"):
+                      arch = line.split(":", 1)[1].strip()
+                      if arch != "iphoneos-arm64":
+                          raise RepackError("not a rootless package (Architecture: %s)" % arch)
+                      line = "Architecture: iphoneos-arm64e"
+                      seen_arch = True
+                  elif line.lower().startswith("conflicts:"):
+                      line = line.replace("roothide", "r-o-o-t-l-e-s-s-")  # same as patch.sh
+                  out.append(line)
+              if not seen_arch:
+                  raise RepackError("control file has no Architecture field")
+              return "\n".join(out) + "\n"
+
+
+          def control_fields(text):
+              fields = {}
+              for line in text.splitlines():
+                  if ":" in line and not line.startswith((" ", "\t")):
+                      name, value = line.split(":", 1)
+                      fields[name.strip()] = value.strip()
+              return fields
+
+
+          # ---------------------------------------------------------------------------------------------
+          # tar helpers
+          # ---------------------------------------------------------------------------------------------
+
+          def norm(name):
+              name = name.strip("/")
+              while name.startswith("./"):
+                  name = name[2:]
+              return "" if name in (".", "") else name.strip("/")
+
+
+          def clone_info(member, rel):
+              info = tarfile.TarInfo("./" + rel if rel else ".")
+              info.mode = member.mode
+              info.uid = member.uid
+              info.gid = member.gid
+              info.uname = member.uname
+              info.gname = member.gname
+              info.mtime = member.mtime
+              info.type = member.type
+              info.linkname = member.linkname
+              info.devmajor = member.devmajor
+              info.devminor = member.devminor
+              return info
+
+
+          def dir_info(rel, template=None):
+              info = tarfile.TarInfo("./" + rel if rel else ".")
+              info.type = tarfile.DIRTYPE
+              info.mode = 0o755
+              info.uid = info.gid = 0
+              info.uname, info.gname = "root", "wheel"
+              info.mtime = template.mtime if template is not None else int(time.time())
+              return info
+
+
+          def write_tar(entries):
+              """entries: [(TarInfo, bytes-or-None)]. ustar when possible (old dpkg builds reject PAX headers)."""
+              for fmt in (tarfile.USTAR_FORMAT, tarfile.GNU_FORMAT):
+                  buffer = io.BytesIO()
+                  try:
+                      with tarfile.open(fileobj=buffer, mode="w", format=fmt) as tar:
+                          for info, payload in entries:
+                              if payload is None:
+                                  tar.addfile(info)
+                              else:
+                                  info.size = len(payload)
+                                  tar.addfile(info, io.BytesIO(payload))
+                      return buffer.getvalue()
+                  except ValueError:
+                      if fmt == tarfile.GNU_FORMAT:
+                          raise
+              raise AssertionError("unreachable")
+
+
+          def xz(data):
+              return lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32)
+
+
+          # ---------------------------------------------------------------------------------------------
+          # convert
+          # ---------------------------------------------------------------------------------------------
+
+          def map_path(rel, keep_real_var):
+              """Path inside the rootless package -> path inside the RootHide package (None = drop)."""
+              if rel == "":
+                  return ""
+              parts = rel.split("/")
+              if parts[:2] == ["var", "jb"]:
+                  return "/".join(parts[2:]) or None
+              if parts == ["var"] and not keep_real_var:
+                  return None
+              return "rootfs/" + rel  # real-filesystem payload, as patch.sh does
+
+
+          def convert_deb(src_path, out_dir):
+              with open(src_path, "rb") as handle:
+                  control_tar, data_tar = split_deb(handle.read())
+              report = []
+
+              # ---- control ----
+              control_entries = []
+              control_text = None
+              with tarfile.open(fileobj=io.BytesIO(control_tar), mode="r:") as tar:
+                  for member in tar:
+                      rel = norm(member.name)
+                      if member.isdir():
+                          control_entries.append((clone_info(member, rel), None))
+                          continue
+                      if not member.isfile():
+                          raise RepackError("unexpected entry in control archive: %s" % member.name)
+                      payload = tar.extractfile(member).read()
+                      info = clone_info(member, rel)
+                      if rel == "control":
+                          control_text = convert_control(payload.decode("utf-8"))
+                          payload = control_text.encode("utf-8")
+                      elif rel in SCRIPT_NAMES:
+                          before = payload.decode("utf-8")
+                          after = convert_script(before)
+                          if "/var/jb" in after:
+                              raise RepackError("%s still mentions /var/jb after conversion" % rel)
+                          if before != after:
+                              report.append("script %s rewritten" % rel)
+                          payload = after.encode("utf-8")
+                          info.mode = 0o755
+                      control_entries.append((info, payload))
+              if control_text is None:
+                  raise RepackError("control archive has no control file")
+              fields = control_fields(control_text)
+              package, version = fields.get("Package"), fields.get("Version")
+              if not package or not version:
+                  raise RepackError("control file lacks Package/Version")
+
+              # ---- data ----
+              with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tar:
+                  members = tar.getmembers()
+                  rels = [norm(member.name) for member in members]
+                  outside = [rel for rel in rels
+                             if rel and rel != "var" and rel.split("/")[:2] != ["var", "jb"]]
+                  keep_real_var = any(rel.split("/")[0] == "var" for rel in outside)
+                  if outside:
+                      report.append("WARNING: %d path(s) outside /var/jb were moved under /rootfs: %s"
+                                    % (len(outside), ", ".join(outside[:5])))
+
+                  entries = []
+                  emitted = set()
+                  root_template = None
+
+                  def ensure_parents(rel, template):
+                      parts = rel.split("/")[:-1]
+                      for depth in range(1, len(parts) + 1):
+                          parent = "/".join(parts[:depth])
+                          if parent not in emitted:
+                              emitted.add(parent)
+                              entries.append((dir_info(parent, template), None))
+
+                  with tempfile.TemporaryDirectory() as tmp:
+                      for member, rel in zip(members, rels):
+                          new_rel = map_path(rel, keep_real_var)
+                          if new_rel is None:
+                              continue
+                          if new_rel == "":
+                              if "" not in emitted:
+                                  emitted.add("")
+                                  root_template = member
+                                  entries.insert(0, (clone_info(member, ""), None))
+                              continue
+                          if new_rel in emitted:
+                              if member.isdir():
+                                  continue
+                              raise RepackError("duplicate path after re-rooting: %s" % new_rel)
+                          ensure_parents(new_rel, member)
+                          emitted.add(new_rel)
+                          info = clone_info(member, new_rel)
+                          if member.isdir():
+                              entries.append((info, None))
+                          elif member.issym():
+                              if in_rootless_prefix(member.linkname):
+                                  report.append("WARNING: symlink %s -> %s points into /var/jb" % (new_rel, member.linkname))
+                              entries.append((info, None))
+                          elif member.islnk():
+                              target = map_path(norm(member.linkname), keep_real_var)
+                              if target is None:
+                                  raise RepackError("hard link %s has an unmappable target" % new_rel)
+                              info.linkname = "./" + target
+                              entries.append((info, None))
+                          elif member.isfile():
+                              payload = tar.extractfile(member).read()
+                              if macho_slices(payload):
+                                  # ldid derives the signing identifier from the file name, so keep the real one.
+                                  scratch_dir = tempfile.mkdtemp(dir=tmp)
+                                  scratch = os.path.join(scratch_dir, os.path.basename(new_rel))
+                                  with open(scratch, "wb") as handle:
+                                      handle.write(payload)
+                                  notes = patch_macho(scratch, new_rel)
+                                  with open(scratch, "rb") as handle:
+                                      payload = handle.read()
+                                  shutil.rmtree(scratch_dir)
+                                  report.append("Mach-O %s: %s" % (new_rel, "; ".join(notes)))
+                              elif b"/var/jb" in payload:
+                                  report.append("WARNING: %s still contains the text /var/jb" % new_rel)
+                              entries.append((info, payload))
+                          else:
+                              raise RepackError("unsupported tar entry type for %s" % member.name)
+                  if "" not in emitted:
+                      entries.insert(0, (dir_info("", root_template), None))
+
+              stamp = int(time.time())
+              out_name = "%s_%s_iphoneos-arm64e.deb" % (package, version)
+              out_path = os.path.join(out_dir, out_name)
+              os.makedirs(out_dir, exist_ok=True)
+              with open(out_path, "wb") as handle:
+                  handle.write(b"!<arch>\n")
+                  handle.write(ar_member("debian-binary", b"2.0\n", stamp))
+                  handle.write(ar_member("control.tar.xz", xz(write_tar(control_entries)), stamp))
+                  handle.write(ar_member("data.tar.xz", xz(write_tar(entries)), stamp))
+              log("%s -> %s" % (os.path.basename(src_path), out_name))
+              for line in report:
+                  log("  " + line)
+              return out_path, report
+
+
+          # ---------------------------------------------------------------------------------------------
+          # verify
+          # ---------------------------------------------------------------------------------------------
+
+          def verify_deb(path):
+              """Check a converted package. Returns (problems, description_lines)."""
+              problems, lines = [], []
+              with open(path, "rb") as handle:
+                  blob = handle.read()
+              control_tar, data_tar = split_deb(blob)
+              lines.append("%s  (%d bytes, sha256 %s)" % (os.path.basename(path), len(blob), hashlib.sha256(blob).hexdigest()))
+
+              with tarfile.open(fileobj=io.BytesIO(control_tar), mode="r:") as tar:
+                  names = []
+                  for member in tar:
+                      rel = norm(member.name)
+                      if not member.isfile():
+                          continue
+                      names.append(rel)
+                      text = tar.extractfile(member).read().decode("utf-8", "replace")
+                      if rel == "control":
+                          fields = control_fields(text)
+                          lines.append("  Package %s  Version %s  Architecture %s" % (
+                              fields.get("Package"), fields.get("Version"), fields.get("Architecture")))
+                          if fields.get("Depends"):
+                              lines.append("  Depends: " + fields["Depends"])
+                          if fields.get("Architecture") != "iphoneos-arm64e":
+                              problems.append("Architecture is %s, expected iphoneos-arm64e" % fields.get("Architecture"))
+                      elif rel in SCRIPT_NAMES:
+                          if "/var/jb" in text:
+                              problems.append("script %s mentions /var/jb" % rel)
+                          if not text.startswith("#!/bin/sh") and not text.startswith("#!/bin/bash") and not text.startswith("#! /"):
+                              problems.append("script %s has an unexpected interpreter line: %r" % (rel, text.split("\n", 1)[0]))
+                          if not member.mode & 0o100:
+                              problems.append("script %s is not executable" % rel)
+                  lines.append("  control members: " + ", ".join(names))
+
+              with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:") as tar:
+                  files = machos = 0
+                  tops = set()
+                  for member in tar:
+                      rel = norm(member.name)
+                      if not rel:
+                          continue
+                      tops.add(rel.split("/")[0])
+                      if rel == "var/jb" or rel.startswith("var/jb/"):
+                          problems.append("path under var/jb: %s" % rel)
+                      if member.issym() and in_rootless_prefix(member.linkname):
+                          problems.append("symlink into /var/jb: %s -> %s" % (rel, member.linkname))
+                      if not member.isfile():
+                          continue
+                      files += 1
+                      payload = tar.extractfile(member).read()
+                      infos = macho_info(payload)
+                      if not infos:
+                          continue
+                      machos += 1
+                      archs = "+".join(arch_name(info) for info in infos)
+                      kind = "executable" if any(info["filetype"] == MH_EXECUTE for info in infos) else "library"
+                      lines.append("  Mach-O %s [%s, %s]" % (rel, kind, archs))
+                      rpaths = list(dict.fromkeys(r for info in infos for r in info["rpaths"]))
+                      if rpaths:
+                          lines.append("      rpaths: " + ", ".join(rpaths))
+                      for reference in rootless_references(infos):
+                          problems.append("%s: %s" % (rel, reference))
+                      for info in infos:
+                          if len(info["rpaths"]) != len(set(info["rpaths"])):
+                              lines.append("      note: duplicate LC_RPATH entries (%s)" % arch_name(info))
+                      if b"/var/jb" in payload:
+                          lines.append("      note: binary contains the text /var/jb")
+                      if b"\xfa\xde\x0c\xc0" not in payload:
+                          problems.append("%s: no code signature" % rel)
+                      if kind == "executable":
+                          entitlements = entitlements_of(payload)
+                          missing = [key for key in ROOTHIDE_ENTITLEMENT_KEYS if "<key>%s</key>" % key not in entitlements]
+                          if missing:
+                              problems.append("%s: missing RootHide entitlements: %s" % (rel, ", ".join(missing)))
+                          lines.append("      entitlements: %d keys" % entitlements.count("<key>"))
+                  lines.append("  %d files, %d Mach-O, top-level: %s" % (files, machos, ", ".join(sorted(tops))))
+              return problems, lines
+
+
+          # ---------------------------------------------------------------------------------------------
+          # command line
+          # ---------------------------------------------------------------------------------------------
+
+          def collect_debs(paths):
+              debs = []
+              for path in paths:
+                  if os.path.isdir(path):
+                      debs += sorted(os.path.join(path, name) for name in os.listdir(path) if name.endswith(".deb"))
+                  else:
+                      debs.append(path)
+              if not debs:
+                  raise RepackError("no .deb files found in: " + ", ".join(paths))
+              return debs
+
+
+          def main(argv=None):
+              parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+              sub = parser.add_subparsers(dest="command", required=True)
+              convert = sub.add_parser("convert", help="repack rootless packages for RootHide")
+              convert.add_argument("inputs", nargs="+")
+              convert.add_argument("--out", required=True)
+              verify = sub.add_parser("verify", help="check converted packages")
+              verify.add_argument("inputs", nargs="+")
+              args = parser.parse_args(argv)
+
+              try:
+                  debs = collect_debs(args.inputs)
+                  if args.command == "convert":
+                      for deb in debs:
+                          convert_deb(deb, args.out)
+                      return 0
+                  failed = False
+                  for deb in debs:
+                      problems, lines = verify_deb(deb)
+                      print("\n".join(lines))
+                      for problem in problems:
+                          failed = True
+                          print("  PROBLEM: " + problem)
+                      print("  result: " + ("FAILED" if problems else "OK"))
+                  return 1 if failed else 0
+              except RepackError as error:
+                  print("[roothide-repack] ERROR: %s" % error, file=sys.stderr)
+                  return 2
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          ROOTHIDE_REPACK_PY_END
+          cat > "$RUNNER_TEMP/tools/ci_build.sh" <<'CI_BUILD_SH_END'
+          #!/bin/bash
+          # Runs on a GitHub-hosted macOS runner.
+          # 1. builds the two rootless packages of ssut/ios-smsserver with the project's own build script,
+          # 2. repacks them for RootHide (iphoneos-arm64e) and checks the result.
+          # Required environment: UPSTREAM_REPO UPSTREAM_REF XCODE_CHOICE WORK OUT TOOLS
+          set -euo pipefail
+
+          say() { printf '\n==> %s\n' "$*"; }
+
+          : "${UPSTREAM_REPO:?}" "${UPSTREAM_REF:?}" "${WORK:?}" "${OUT:?}" "${TOOLS:?}"
+          XCODE_CHOICE="${XCODE_CHOICE:-auto}"
+          mkdir -p "$WORK" "$OUT/rootless" "$OUT/roothide"
+
+          say "Runner"
+          sw_vers || true
+          uname -m
+
+          # ---------------------------------------------------------------- tools
+          say "Tools"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_ANALYTICS=1
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || brew install ldid
+          fi
+          command -v lzma >/dev/null 2>&1 || brew install xz   # Theos packs the tweak with "lzma"
+          brew install cocoapods || echo "brew could not install CocoaPods; trying the preinstalled one"
+          command -v pod >/dev/null 2>&1 || { echo "CocoaPods (pod) is not available"; exit 1; }
+          echo "ldid:      $( (ldid 2>&1 || true) | head -1)"
+          echo "cocoapods: $(pod --version)"
+          echo "python3:   $(python3 --version 2>&1) ($(command -v python3))"
+
+          say "Theos"
+          export THEOS="$HOME/theos"
+          if [ ! -d "$THEOS/makefiles" ]; then
+            git clone --quiet --recursive --depth 1 --shallow-submodules https://github.com/theos/theos.git "$THEOS"
+          fi
+          THEOS_COMMIT=$(git -C "$THEOS" rev-parse --short HEAD)
+          echo "theos $THEOS_COMMIT"
+
+          # ---------------------------------------------------------------- source
+          say "Source $UPSTREAM_REPO @ $UPSTREAM_REF"
+          SRC="$WORK/src"
+          rm -rf "$SRC"
+          mkdir -p "$SRC"
+          cd "$SRC"
+          git init -q .
+          git remote add origin "$UPSTREAM_REPO"
+          git fetch -q --depth 1 origin "$UPSTREAM_REF"
+          git checkout -q --detach FETCH_HEAD
+          SRC_COMMIT=$(git rev-parse HEAD)
+          echo "commit $SRC_COMMIT"
+          git log -1 --format='%an, %ad: %s' || true
+
+          # ---------------------------------------------------------------- Xcode
+          say "Xcode"
+          xcode_version() {
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/version.plist" 2>/dev/null || true
+          }
+
+          # Prints "version<TAB>path" for every stable Xcode on the runner, oldest first.
+          list_xcodes() {
+            local app real ver
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app/Contents/Developer" ] || continue
+              case "$(basename "$app")" in
+                *[Bb]eta*|*[Cc]andidate*|*_RC*) continue ;;
+              esac
+              ver=$(xcode_version "$app")
+              [ -n "$ver" ] || continue
+              real=$(cd "$app" && pwd -P)
+              printf '%s\t%s\n' "$ver" "$real"
+            done | python3 -c '
+          import sys
+          rows = {}
+          for line in sys.stdin:
+              version, path = line.rstrip("\n").split("\t")
+              rows[path] = version
+          key = lambda version: [int(part) if part.isdigit() else 0 for part in version.split(".")]
+          for path, version in sorted(rows.items(), key=lambda item: (key(item[1]), item[0])):
+              print(version + "\t" + path)
+          '
+          }
+
+          DEFAULT_DEV=$(xcode-select -p)
+          default_app="${DEFAULT_DEV%/Contents/Developer}"
+          if [ -d "$default_app" ]; then
+            default_app=$(cd "$default_app" && pwd -P)
+          fi
+          CANDIDATES=$(list_xcodes)
+          echo "installed (stable):"
+          printf '%s\n' "$CANDIDATES" | sed 's/^/  /'
+          echo "runner default: $default_app"
+          newest_app=$(printf '%s\n' "$CANDIDATES" | tail -1 | cut -f2)
+          if [ -z "$newest_app" ]; then
+            newest_app="$default_app"
+          fi
+
+          case "$XCODE_CHOICE" in
+            auto)
+              attempts="$newest_app"
+              if [ "$default_app" != "$newest_app" ]; then
+                attempts="$attempts
+          $default_app"
+              fi
+              ;;
+            default)
+              attempts="$default_app"
+              ;;
+            *)
+              attempts=$(printf '%s\n' "$CANDIDATES" | awk -F'\t' -v want="$XCODE_CHOICE" '$1 == want || index($1, want ".") == 1 { print $2 }' | tail -1)
+              if [ -z "$attempts" ]; then
+                echo "Xcode $XCODE_CHOICE is not installed on this runner"
+                exit 1
+              fi
+              ;;
+          esac
+
+          # ---------------------------------------------------------------- build (project's own script)
+          build_with() {
+            sudo xcode-select -s "$1/Contents/Developer" \
+              && xcodebuild -version \
+              && cd "$SRC" \
+              && rm -rf package/.work package/out libsmserver/.theos libsmserver/packages \
+              && bash ./package/build-rootless.sh </dev/null
+          }
+
+          built_with=""
+          while IFS= read -r app <&3; do
+            [ -n "$app" ] || continue
+            say "Build with $(basename "$app") (Xcode $(xcode_version "$app"))"
+            if build_with "$app"; then
+              built_with="$app"
+              break
+            fi
+            echo "!! build with $(basename "$app") failed"
+          done 3<<EOF
+          $attempts
+          EOF
+          if [ -z "$built_with" ]; then
+            echo "All build attempts failed"
+            exit 1
+          fi
+
+          say "Rootless packages"
+          cp "$SRC"/package/out/*.deb "$OUT/rootless/"
+          ls -l "$OUT/rootless"
+          count=$(find "$OUT/rootless" -name '*.deb' | wc -l | tr -d ' ')
+          if [ "$count" != "2" ]; then
+            echo "expected 2 packages, found $count"
+            exit 1
+          fi
+
+          # ---------------------------------------------------------------- RootHide
+          # The repack step signs with ProcursusTeam's ldid (the one RootHide Patcher requires), pinned by checksum.
+          # If it cannot be fetched, the ldid installed above is used instead (same merge behaviour).
+          say "ldid for the repack step"
+          LDID_TAG="v2.1.5-procursus8"
+          ldid_asset=""
+          ldid_sum=""
+          case "$(uname -s)-$(uname -m)" in
+            Darwin-arm64)  ldid_asset="ldid_macosx_arm64";  ldid_sum="99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df" ;;
+            Darwin-x86_64) ldid_asset="ldid_macosx_x86_64"; ldid_sum="d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6" ;;
+            Linux-x86_64)  ldid_asset="ldid_linux_x86_64";  ldid_sum="d7d8c8b06ec913b2778e3e2e0306b5383e83fafe994a3f8acf25f4a525e2a9e9" ;;
+          esac
+          pinned_ldid="$TOOLS/ldid-procursus"
+          use_pinned=no
+          if [ -n "$ldid_asset" ] && curl -fsSL --retry 3 --max-time 120 -o "$pinned_ldid" \
+               "https://github.com/ProcursusTeam/ldid/releases/download/$LDID_TAG/$ldid_asset"; then
+            actual_sum=$(shasum -a 256 "$pinned_ldid" | cut -d' ' -f1)
+            if [ "$actual_sum" = "$ldid_sum" ]; then
+              chmod +x "$pinned_ldid"
+              banner=$("$pinned_ldid" 2>&1 || true)
+              case "$banner" in
+                *procursus*) use_pinned=yes ;;
+              esac
+            else
+              echo "checksum mismatch for $ldid_asset: $actual_sum"
+            fi
+          fi
+          if [ "$use_pinned" = "yes" ]; then
+            export LDID="$pinned_ldid"
+            echo "using ProcursusTeam ldid $LDID_TAG"
+          else
+            echo "ProcursusTeam ldid is not available here; using $(command -v ldid)"
+          fi
+
+          say "Repack for RootHide"
+          python3 "$TOOLS/roothide_repack.py" convert "$OUT/rootless" --out "$OUT/roothide"
+
+          say "Verify"
+          python3 "$TOOLS/roothide_repack.py" verify "$OUT/roothide" | tee "$OUT/report.txt"
+
+          {
+            echo "source: ${UPSTREAM_REPO%.git} @ $SRC_COMMIT"
+            echo "xcode: $(xcodebuild -version | tr '\n' ' ')"
+            echo "theos: $THEOS_COMMIT"
+            echo "runner: $(sw_vers -productName) $(sw_vers -productVersion) $(uname -m)"
+          } > "$OUT/build-info.txt"
+          (cd "$OUT" && shasum -a 256 roothide/*.deb rootless/*.deb > SHA256SUMS.txt)
+          cat "$OUT/build-info.txt"
+          say "Done"
+          CI_BUILD_SH_END
+          cat > "$RUNNER_TEMP/tools/ci_publish.sh" <<'CI_PUBLISH_SH_END'
+          #!/bin/bash
+          # Publishes what the build produced as a GitHub release of this repository:
+          # the packages when the build succeeded, the build log in every case.
+          # Required environment: OUT GH_TOKEN GITHUB_REPOSITORY GITHUB_SHA GITHUB_RUN_NUMBER
+          set -uo pipefail
+
+          : "${OUT:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}" "${GITHUB_RUN_NUMBER:?}"
+          BUILD_OUTCOME="${BUILD_OUTCOME:-failure}"
+          mkdir -p "$OUT"
+          cd "$OUT" || exit 1
+
+          TAG="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT:-1}"
+          if [ ! -s build-log.txt ]; then
+            echo "(no build log was captured)" > build-log.txt
+          fi
+
+          files=(build-log.txt)
+          for f in roothide/*.deb rootless/*.deb SHA256SUMS.txt report.txt; do
+            if [ -f "$f" ]; then
+              files+=("$f")
+            fi
+          done
+          roothide_count=$(find roothide -name '*.deb' 2>/dev/null | wc -l | tr -d ' ')
+
+          tweak_deb=$(basename "$(find roothide -name 'com.janshai.libsmserver_*.deb' 2>/dev/null | head -1)" 2>/dev/null)
+          app_deb=$(basename "$(find roothide -name 'com.ianwelker.smserver_*.deb' 2>/dev/null | head -1)" 2>/dev/null)
+
+          if [ "$BUILD_OUTCOME" = "success" ] && [ "$roothide_count" = "2" ] && [ -n "$tweak_deb" ] && [ -n "$app_deb" ]; then
+            result=ok
+            title="SMServer cho RootHide (build ${GITHUB_RUN_NUMBER})"
+            flags=(--latest)
+            {
+              echo "Hai gói dưới đây đã được chuyển sang định dạng RootHide (\`iphoneos-arm64e\`) và qua bước tự kiểm tra."
+              echo
+              echo "### Cài trên iPhone (Dopamine RootHide)"
+              echo
+              echo "Mở trang này bằng Safari trên chính iPhone, rồi:"
+              echo
+              echo "1. Tải \`${tweak_deb}\`, mở bằng Sileo và cài. Máy sẽ respring."
+              echo "2. Tải \`${app_deb}\`, mở bằng Sileo và cài (Sileo tự kéo gói \`openssl\`)."
+              echo "3. Mở app SMServer, đổi mật khẩu mặc định (\`toor\`) rồi bấm **Start server**."
+              echo
+              echo "Hai file \`..._iphoneos-arm64.deb\` là bản rootless gốc, chỉ để dự phòng (chuyển bằng RootHide Patcher). Đừng cài thẳng chúng trên RootHide."
+              echo
+              echo "### Thông tin bản dựng"
+              echo
+              echo '```'
+              cat build-info.txt 2>/dev/null
+              echo '```'
+              echo
+              echo "<details><summary>Kết quả kiểm tra gói</summary>"
+              echo
+              echo '```'
+              cat report.txt 2>/dev/null
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+              echo "SMServer là phần mềm GPL-3.0; mã nguồn đúng với bản dựng này nằm ở commit ghi trong mục thông tin bản dựng."
+            } > notes.md
+          else
+            result=failed
+            title="Build ${GITHUB_RUN_NUMBER} bị lỗi"
+            flags=(--prerelease)
+            {
+              echo "Bản dựng này **không thành công**, chưa có gói để cài."
+              echo
+              echo "File \`build-log.txt\` bên dưới chứa toàn bộ nhật ký. Phần cuối nhật ký:"
+              echo
+              echo '```'
+              tail -n 60 build-log.txt | cut -c1-400
+              echo '```'
+            } > notes.md
+          fi
+
+          gh release create "$TAG" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$title" --notes-file notes.md "${flags[@]}"
+          status=$?
+
+          url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              if [ "$status" -ne 0 ]; then
+                echo "Không tạo được release (gh thoát với mã $status). Xem bản sao trong mục Artifacts của lần chạy này."
+              elif [ "$result" = "ok" ]; then
+                echo "Xong. Gói cài nằm ở: $url"
+              else
+                echo "Build lỗi. Nhật ký nằm ở: $url"
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "release: $url (result=$result, gh exit=$status)"
+          exit "$status"
+          CI_PUBLISH_SH_END
+
+      - name: Build SMServer and repack for RootHide
+        id: build
+        run: bash "$TOOLS/ci_build.sh" 2>&1 | tee "$OUT/build-log.txt"
+
+      - name: Publish release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: bash "$TOOLS/ci_publish.sh"
+
+      - name: Keep a copy as workflow artifact
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: smserver-roothide
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
